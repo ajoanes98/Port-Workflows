@@ -44,21 +44,38 @@ jobs:
       SPACELIFT_API_KEY_ID: ${{ secrets.SPACELIFT_API_KEY_ID }}
       SPACELIFT_API_KEY_SECRET: ${{ secrets.SPACELIFT_API_KEY_SECRET }}
       SPACELIFT_API_ENDPOINT: https://ajoanes98.app.us.spacelift.io/graphql
+      PORT_BASE_URL: https://api.us.port.io
 
     steps:
+      - name: Authenticate to Port
+        if: ${{ inputs.port_run_id != '' }}
+        id: port_auth
+        run: |
+          TOKEN=$(curl -sS -X POST "$PORT_BASE_URL/v1/auth/access_token" \
+            -H "Content-Type: application/json" \
+            -d "{\"clientId\":\"${{ secrets.PORT_CLIENT_ID }}\",\"clientSecret\":\"${{ secrets.PORT_CLIENT_SECRET }}\"}" \
+            | jq -r '.accessToken')
+          if [ -z "$TOKEN" ] || [ "$TOKEN" = "null" ]; then
+            echo "Failed to obtain Port access token"
+            exit 1
+          fi
+          echo "token=$TOKEN" >> "$GITHUB_OUTPUT"
+
       - name: Report started to Port
         if: ${{ inputs.port_run_id != '' }}
-        uses: port-labs/port-github-action@v1
-        with:
-          clientId: ${{ secrets.PORT_CLIENT_ID }}
-          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
-          baseUrl: https://api.us.port.io
-          operation: PATCH_RUN
-          runId: ${{ inputs.port_run_id }}
-          logMessage: |
-            🚀 Provisioning AI dev environment for ${{ inputs.service }}
-            Developer: ${{ inputs.developer }}
-            LiteLLM tier: ${{ inputs.litellm_tier }}
+        env:
+          PORT_TOKEN: ${{ steps.port_auth.outputs.token }}
+          NODE_RUN_ID: ${{ inputs.port_run_id }}
+        run: |
+          PAYLOAD=$(jq -n \
+            --arg message "🚀 Provisioning AI dev environment for ${{ inputs.service }}
+          Developer: ${{ inputs.developer }}
+          LiteLLM tier: ${{ inputs.litellm_tier }}" \
+            '{logs:[{level:"INFO",message:$message}]}')
+          curl -sS -f -X POST "$PORT_BASE_URL/v1/workflows/nodes/runs/${NODE_RUN_ID}/logs" \
+            -H "Authorization: Bearer $PORT_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD"
 
       - name: Log provisioning request
         run: |
@@ -94,26 +111,29 @@ jobs:
 
       - name: Report success to Port
         if: ${{ success() && inputs.port_run_id != '' }}
-        uses: port-labs/port-github-action@v1
-        with:
-          clientId: ${{ secrets.PORT_CLIENT_ID }}
-          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
-          baseUrl: https://api.us.port.io
-          operation: PATCH_RUN
-          runId: ${{ inputs.port_run_id }}
-          status: SUCCESS
-          logMessage: |
-            ✅ AI dev environment provisioned for ${{ inputs.service }}
-            SpaceLift workspace: ${{ steps.spacelift.outputs.workspace_id }}
+        env:
+          PORT_TOKEN: ${{ steps.port_auth.outputs.token }}
+          NODE_RUN_ID: ${{ inputs.port_run_id }}
+        run: |
+          PAYLOAD=$(jq -n \
+            --arg message "✅ AI dev environment provisioned for ${{ inputs.service }}
+          SpaceLift workspace: ${{ steps.spacelift.outputs.workspace_id }}" \
+            '{logs:[{level:"INFO",message:$message}]}')
+          curl -sS -f -X POST "$PORT_BASE_URL/v1/workflows/nodes/runs/${NODE_RUN_ID}/logs" \
+            -H "Authorization: Bearer $PORT_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD"
 
       - name: Report failure to Port
         if: ${{ failure() && inputs.port_run_id != '' }}
-        uses: port-labs/port-github-action@v1
-        with:
-          clientId: ${{ secrets.PORT_CLIENT_ID }}
-          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
-          baseUrl: https://api.us.port.io
-          operation: PATCH_RUN
-          runId: ${{ inputs.port_run_id }}
-          status: FAILURE
-          logMessage: "❌ Failed to provision AI dev environment for ${{ inputs.service }}"
+        env:
+          PORT_TOKEN: ${{ steps.port_auth.outputs.token }}
+          NODE_RUN_ID: ${{ inputs.port_run_id }}
+        run: |
+          PAYLOAD=$(jq -n \
+            --arg message "❌ Failed to provision AI dev environment for ${{ inputs.service }}" \
+            '{logs:[{level:"ERROR",message:$message}]}')
+          curl -sS -f -X POST "$PORT_BASE_URL/v1/workflows/nodes/runs/${NODE_RUN_ID}/logs" \
+            -H "Authorization: Bearer $PORT_TOKEN" \
+            -H "Content-Type: application/json" \
+            -d "$PAYLOAD"
