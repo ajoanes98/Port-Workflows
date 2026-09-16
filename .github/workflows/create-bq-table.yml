@@ -1,0 +1,205 @@
+name: Create BigQuery Table TF and PR
+
+on:
+  workflow_dispatch:
+    inputs:
+      entity_identifier:
+        description: Port bq_table entity identifier
+        required: true
+        type: string
+      gcp_project:
+        description: GCP project entity identifier
+        required: true
+        type: string
+      dataset:
+        description: Dataset entity identifier
+        required: true
+        type: string
+      dataset_id:
+        description: BigQuery dataset id
+        required: true
+        type: string
+      environment:
+        description: Target environment (dev, qa, prod)
+        required: true
+        type: string
+      table_name_suffix:
+        description: Table suffix entered by the user
+        required: true
+        type: string
+      table_name:
+        description: Full table name with gcp-afp- prefix
+        required: true
+        type: string
+      table_type:
+        description: Table partitioning/type selection
+        required: true
+        type: string
+      description:
+        description: Table description
+        required: true
+        type: string
+      partition_required:
+        description: Whether partitioning is required
+        required: true
+        type: string
+      op_asset_owner:
+        description: Asset owner email
+        required: true
+        type: string
+      ogd_origen_tabla:
+        description: Source system label
+        required: true
+        type: string
+      op_capa:
+        description: Data layer label
+        required: true
+        type: string
+      vb_arquitectura_url:
+        description: Optional architecture VB URL
+        required: false
+        type: string
+      port_context:
+        description: Port workflow run identifier
+        required: true
+        type: string
+
+jobs:
+  create-bq-table-pr:
+    runs-on: ubuntu-latest
+    env:
+      PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
+      PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+
+    steps:
+      - name: Report run started
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.us.port.io
+          operation: PATCH_RUN
+          runId: ${{ inputs.port_context }}
+          logMessage: "Generating Terraform and opening PR for ${{ inputs.table_name }}"
+
+      - name: Update entity status to generating_terraform
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.us.port.io
+          operation: UPSERT
+          identifier: ${{ inputs.entity_identifier }}
+          blueprint: bq_table
+          properties: |
+            {
+              "provisioning_status": "generating_terraform"
+            }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate Terraform file
+        id: generate
+        run: |
+          TABLE_RESOURCE_NAME=$(echo "${{ inputs.table_name }}" | tr '-' '_' | tr '.' '_')
+          PARTITION_BLOCK="# Partitioning details deferred for demo"
+          if [ "${{ inputs.partition_required }}" = "true" ]; then
+            PARTITION_BLOCK="# TODO: add time/range partitioning once client requirements are finalized"
+          fi
+
+          TARGET_DIR="terraform/bigquery/${{ inputs.gcp_project }}/${{ inputs.dataset_id }}"
+          mkdir -p "$TARGET_DIR"
+          TARGET_FILE="$TARGET_DIR/${{ inputs.table_name }}.tf"
+
+          sed \
+            -e "s/{{GCP_PROJECT}}/${{ inputs.gcp_project }}/g" \
+            -e "s/{{DATASET_ID}}/${{ inputs.dataset_id }}/g" \
+            -e "s/{{TABLE_NAME}}/${{ inputs.table_name }}/g" \
+            -e "s/{{TABLE_RESOURCE_NAME}}/$TABLE_RESOURCE_NAME/g" \
+            -e "s/{{DESCRIPTION}}/${{ inputs.description }}/g" \
+            -e "s/{{OP_ASSET_OWNER}}/${{ inputs.op_asset_owner }}/g" \
+            -e "s/{{OGD_ORIGEN_TABLA}}/${{ inputs.ogd_origen_tabla }}/g" \
+            -e "s/{{OP_CAPA}}/${{ inputs.op_capa }}/g" \
+            -e "s/{{ENVIRONMENT}}/${{ inputs.environment }}/g" \
+            -e "s|{{PARTITION_BLOCK}}|$PARTITION_BLOCK|g" \
+            templates/bigquery-table.tf.tpl > "$TARGET_FILE"
+
+          BRANCH="bq-table/${{ inputs.table_name }}"
+          echo "target_file=$TARGET_FILE" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Create branch, commit, and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "${{ steps.generate.outputs.branch }}"
+          git add "${{ steps.generate.outputs.target_file }}"
+          git commit -m "feat(bq): add table ${{ inputs.table_name }} for ${{ inputs.environment }}"
+          git push origin "${{ steps.generate.outputs.branch }}"
+
+      - name: Create pull request
+        id: pr
+        run: |
+          PR_URL=$(gh pr create \
+            --base main \
+            --head "${{ steps.generate.outputs.branch }}" \
+            --title "BigQuery table: ${{ inputs.table_name }} (${{ inputs.environment }})" \
+            --body "Automated PR from Port workflow.\n\n- Project: ${{ inputs.gcp_project }}\n- Dataset: ${{ inputs.dataset_id }}\n- Table: ${{ inputs.table_name }}\n- Type: ${{ inputs.table_type }}\n- Owner: ${{ inputs.op_asset_owner }}\n- VB Arquitectura: ${{ inputs.vb_arquitectura_url }}")
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Update entity with PR details
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.us.port.io
+          operation: UPSERT
+          identifier: ${{ inputs.entity_identifier }}
+          blueprint: bq_table
+          properties: |
+            {
+              "provisioning_status": "pr_created",
+              "pr_url": "${{ steps.pr.outputs.pr_url }}"
+            }
+
+      - name: Report success to Port
+        if: success()
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.us.port.io
+          operation: PATCH_RUN
+          runId: ${{ inputs.port_context }}
+          status: SUCCESS
+          logMessage: |
+            PR created for ${{ inputs.table_name }}: ${{ steps.pr.outputs.pr_url }}
+
+      - name: Report failure to Port
+        if: failure()
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.us.port.io
+          operation: PATCH_RUN
+          runId: ${{ inputs.port_context }}
+          status: FAILURE
+          logMessage: "Failed to generate Terraform or create PR for ${{ inputs.table_name }}"
+
+      - name: Mark entity failed
+        if: failure()
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.us.port.io
+          operation: UPSERT
+          identifier: ${{ inputs.entity_identifier }}
+          blueprint: bq_table
+          properties: |
+            {
+              "provisioning_status": "failed"
+            }

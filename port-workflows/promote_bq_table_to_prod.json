@@ -1,0 +1,97 @@
+{
+  "identifier": "promote_bq_table_to_prod",
+  "title": "Promover tabla a produccion",
+  "icon": "BigQuery",
+  "description": "Promueve una tabla BigQuery de QA a produccion tras aprobacion de Gobierno de Datos.",
+  "category": "BigQuery",
+  "allowAnyoneToViewRuns": true,
+  "nodes": [
+    {
+      "identifier": "trigger",
+      "title": "Promover tabla",
+      "config": {
+        "type": "SELF_SERVE_TRIGGER",
+        "actionCardButtonText": "Promover",
+        "executeActionButtonText": "Promover",
+        "permissions": {
+          "roles": ["Member"]
+        },
+        "contexts": [
+          {
+            "on": "ENTITY",
+            "userInput": "bq_table"
+          }
+        ],
+        "userInputs": {
+          "properties": {
+            "bq_table": {
+              "type": "string",
+              "format": "entity",
+              "blueprint": "bq_table",
+              "title": "Tabla BigQuery"
+            }
+          },
+          "required": ["bq_table"]
+        }
+      }
+    },
+    {
+      "identifier": "dispatch_prod_promotion",
+      "title": "Generar Terraform prod",
+      "config": {
+        "type": "INTEGRATION_ACTION",
+        "installationId": "github-ocean-remove",
+        "integrationProvider": "github-ocean",
+        "integrationInvocationType": "dispatch_workflow",
+        "integrationActionExecutionProperties": {
+          "org": "ajoanes98",
+          "repo": "Port-Workflows",
+          "workflow": "promote-bq-table-to-prod.yml",
+          "reportWorkflowStatus": true,
+          "workflowInputs": {
+            "entity_identifier": "{{ .outputs.trigger.bq_table }}",
+            "table_name": "{{ .outputs.trigger.bq_table | split(\":\") | last }}",
+            "source_dataset": "{{ .outputs.trigger.bq_table | split(\":\") | .[0] }}:{{ .outputs.trigger.bq_table | split(\":\") | .[1] }}",
+            "source_dataset_id": "{{ .outputs.trigger.bq_table | split(\":\") | .[1] }}",
+            "port_context": "{{ .workflowRun.identifier }}"
+          }
+        },
+        "onFailure": "continue"
+      }
+    },
+    {
+      "identifier": "check_promotion_result",
+      "title": "Resultado promocion",
+      "config": {
+        "type": "CONDITION",
+        "outlets": [
+          {
+            "identifier": "success",
+            "title": "PR prod creado",
+            "expression": "(.outputs.dispatch_prod_promotion.workflowStatus // \"unknown\") == \"success\""
+          }
+        ]
+      }
+    },
+    {
+      "identifier": "notify_promotion_failed",
+      "title": "Notificar fallo promocion",
+      "config": {
+        "type": "UPSERT_ENTITY",
+        "blueprintIdentifier": "bq_table",
+        "mapping": {
+          "identifier": "{{ .outputs.trigger.bq_table }}",
+          "properties": {
+            "provisioning_status": "failed"
+          }
+        },
+        "onFailure": "continue"
+      }
+    }
+  ],
+  "connections": [
+    { "sourceIdentifier": "trigger", "targetIdentifier": "dispatch_prod_promotion" },
+    { "sourceIdentifier": "dispatch_prod_promotion", "targetIdentifier": "check_promotion_result" },
+    { "sourceIdentifier": "check_promotion_result", "targetIdentifier": "notify_promotion_failed", "fallback": true }
+  ]
+}

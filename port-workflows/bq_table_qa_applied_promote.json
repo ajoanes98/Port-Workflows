@@ -1,0 +1,120 @@
+{
+  "identifier": "bq_table_qa_applied_promote",
+  "title": "Auto-solicitar promocion QA a Prod",
+  "icon": "BigQuery",
+  "description": "Cuando una tabla BigQuery pasa a applied en QA, solicita aprobacion de Gobierno de Datos para promover a prod.",
+  "category": "BigQuery",
+  "allowAnyoneToViewRuns": true,
+  "nodes": [
+    {
+      "identifier": "trigger",
+      "config": {
+        "type": "EVENT_TRIGGER",
+        "event": {
+          "type": "ENTITY_UPDATED",
+          "blueprintIdentifier": "bq_table"
+        },
+        "condition": {
+          "type": "JQ",
+          "combinator": "and",
+          "expressions": [
+            ".diff.after.properties.provisioning_status == \"applied\"",
+            ".diff.after.properties.environment == \"qa\"",
+            "(.diff.before.properties.provisioning_status // \"\") != \"applied\""
+          ]
+        }
+      }
+    },
+    {
+      "identifier": "mark_pending_promotion",
+      "title": "Marcar pendiente promocion",
+      "config": {
+        "type": "UPSERT_ENTITY",
+        "blueprintIdentifier": "bq_table",
+        "mapping": {
+          "identifier": "{{ .outputs.trigger.diff.after.identifier }}",
+          "properties": {
+            "provisioning_status": "pending_prod_promotion"
+          }
+        }
+      }
+    },
+    {
+      "identifier": "gobierno_approval",
+      "title": "Aprobacion Gobierno de Datos",
+      "config": {
+        "type": "INPUT",
+        "description": "La tabla {{ .outputs.trigger.diff.after.title }} fue aplicada en QA. Apruebe la promocion a produccion.",
+        "userInputs": {
+          "properties": {
+            "promotion_notes": {
+              "type": "string",
+              "format": "multi-line",
+              "title": "Notas de promocion"
+            }
+          },
+          "buttons": [
+            { "identifier": "approve", "label": "Aprobar promocion", "variant": "PRIMARY" },
+            { "identifier": "reject", "label": "Rechazar", "variant": "DANGER" }
+          ]
+        },
+        "outlets": [
+          {
+            "evaluationMethod": "button",
+            "identifier": "approve",
+            "title": "Aprobado",
+            "numOfResponders": 1
+          },
+          {
+            "evaluationMethod": "button",
+            "identifier": "reject",
+            "title": "Rechazado",
+            "numOfResponders": 1
+          }
+        ],
+        "responders": {
+          "teams": ["gobierno_de_datos"]
+        },
+        "notifications": [
+          { "target": "email", "fields": [] },
+          { "target": "slack" }
+        ]
+      }
+    },
+    {
+      "identifier": "trigger_prod_promotion",
+      "title": "Disparar promocion a prod",
+      "config": {
+        "type": "WEBHOOK",
+        "url": "https://api.us.port.io/v1/workflows/promote_bq_table_to_prod/runs",
+        "method": "POST",
+        "body": {
+          "inputs": {
+            "bq_table": "{{ .outputs.trigger.diff.after.identifier }}"
+          }
+        }
+      }
+    },
+    {
+      "identifier": "mark_promotion_rejected",
+      "title": "Marcar promocion rechazada",
+      "config": {
+        "type": "UPSERT_ENTITY",
+        "blueprintIdentifier": "bq_table",
+        "mapping": {
+          "identifier": "{{ .outputs.trigger.diff.after.identifier }}",
+          "properties": {
+            "provisioning_status": "prod_promotion_rejected"
+          }
+        },
+        "onFailure": "continue"
+      }
+    }
+  ],
+  "connections": [
+    { "sourceIdentifier": "trigger", "targetIdentifier": "mark_pending_promotion" },
+    { "sourceIdentifier": "mark_pending_promotion", "targetIdentifier": "gobierno_approval" },
+    { "sourceIdentifier": "gobierno_approval", "targetIdentifier": "trigger_prod_promotion", "sourceOutletIdentifier": "approve" },
+    { "sourceIdentifier": "gobierno_approval", "targetIdentifier": "mark_promotion_rejected", "sourceOutletIdentifier": "reject" }
+  ]
+}

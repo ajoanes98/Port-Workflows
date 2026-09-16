@@ -1,0 +1,323 @@
+{
+  "identifier": "manage_bigquery_table",
+  "title": "Gestion de tabla BigQuery",
+  "icon": "BigQuery",
+  "description": "Crear tablas BigQuery con formulario multi-paso, generacion Terraform, PR y aprobacion QA.",
+  "category": "BigQuery",
+  "allowAnyoneToViewRuns": true,
+  "nodes": [
+    {
+      "identifier": "trigger",
+      "title": "Solicitud tabla BigQuery",
+      "config": {
+        "type": "SELF_SERVE_TRIGGER",
+        "actionCardButtonText": "Crear tabla",
+        "executeActionButtonText": "Enviar",
+        "permissions": {
+          "roles": ["Member"]
+        },
+        "userInputs": {
+          "properties": {
+            "operation": {
+              "type": "string",
+              "title": "Operacion",
+              "description": "Solo crear esta habilitado en esta demo.",
+              "enum": ["crear", "modificar", "eliminar", "revisar"],
+              "default": "crear",
+              "enumColors": {
+                "crear": "green",
+                "modificar": "lightGray",
+                "eliminar": "lightGray",
+                "revisar": "lightGray"
+              }
+            },
+            "gcp_project": {
+              "type": "string",
+              "format": "entity",
+              "blueprint": "gcp_project",
+              "title": "Proyecto GCP"
+            },
+            "environment": {
+              "type": "string",
+              "title": "Ambiente",
+              "enum": ["dev", "qa", "prod"]
+            },
+            "vb_arquitectura_url": {
+              "type": "string",
+              "format": "url",
+              "title": "VB de Arquitectura (opcional)",
+              "description": "URL al documento de validacion de arquitectura"
+            },
+            "table_name_suffix": {
+              "type": "string",
+              "title": "Nombre de la tabla (sufijo)",
+              "description": "Ingrese solo el sufijo. La tabla se creara como gcp-afp-{sufijo}",
+              "pattern": "^[a-z0-9_]+$",
+              "minLength": 1
+            },
+            "table_type": {
+              "type": "string",
+              "title": "Tipo de tabla",
+              "enum": [
+                "sin_particion",
+                "particion_tiempo",
+                "por_rango",
+                "cluster_rango",
+                "cluster_tiempo",
+                "por_cluster",
+                "biglake_oracle",
+                "biglake_oracle_rango",
+                "biglake_oracle_tiempo"
+              ]
+            },
+            "dataset": {
+              "type": "string",
+              "format": "entity",
+              "blueprint": "bq_dataset",
+              "title": "Dataset"
+            },
+            "description": {
+              "type": "string",
+              "format": "multi-line",
+              "title": "Descripcion de la tabla"
+            },
+            "partition_required": {
+              "type": "boolean",
+              "title": "Particion obligatoria?",
+              "default": false
+            },
+            "op_asset_owner": {
+              "type": "string",
+              "format": "user",
+              "title": "OP Asset Owner"
+            },
+            "ogd_origen_tabla": {
+              "type": "string",
+              "title": "OGD Origen tabla",
+              "enum": [
+                "Oracle database",
+                "SQL server",
+                "BigQuery",
+                "Sybase Ase",
+                "SAP IQ",
+                "Cloud SQL",
+                "PostgreSQL GCP",
+                "Otro"
+              ]
+            },
+            "op_capa": {
+              "type": "string",
+              "title": "OP Capa",
+              "enum": ["Crudo", "Curado", "Produccion"]
+            }
+          },
+          "required": [
+            "operation",
+            "gcp_project",
+            "environment",
+            "table_name_suffix",
+            "table_type",
+            "dataset",
+            "description",
+            "partition_required",
+            "op_asset_owner",
+            "ogd_origen_tabla",
+            "op_capa"
+          ],
+          "steps": [
+            {
+              "title": "Datos de servicio",
+              "order": ["operation", "gcp_project", "environment", "vb_arquitectura_url"]
+            },
+            {
+              "title": "Datos de tabla",
+              "order": ["table_name_suffix", "table_type", "dataset", "description", "partition_required"]
+            },
+            {
+              "title": "Metadatos",
+              "order": ["op_asset_owner", "ogd_origen_tabla", "op_capa"]
+            }
+          ],
+          "validations": [
+            {
+              "engine": "jq",
+              "constraint": ".form.operation == \"crear\"",
+              "message": "Solo la operacion crear esta disponible en esta demo"
+            }
+          ]
+        }
+      }
+    },
+    {
+      "identifier": "upsert_bq_table",
+      "title": "Registrar tabla en Port",
+      "config": {
+        "type": "UPSERT_ENTITY",
+        "blueprintIdentifier": "bq_table",
+        "mapping": {
+          "identifier": "{{ .outputs.trigger.dataset }}:gcp-afp-{{ .outputs.trigger.table_name_suffix }}",
+          "title": "gcp-afp-{{ .outputs.trigger.table_name_suffix }}",
+          "properties": {
+            "table_type": "{{ .outputs.trigger.table_type }}",
+            "description": "{{ .outputs.trigger.description }}",
+            "partition_required": "{{ .outputs.trigger.partition_required }}",
+            "op_asset_owner": "{{ .outputs.trigger.op_asset_owner }}",
+            "ogd_origen_tabla": "{{ .outputs.trigger.ogd_origen_tabla }}",
+            "op_capa": "{{ .outputs.trigger.op_capa }}",
+            "environment": "{{ .outputs.trigger.environment }}",
+            "provisioning_status": "submitted",
+            "requested_by": "{{ .workflowRun.trigger.by.email }}"
+          },
+          "relations": {
+            "dataset": "{{ .outputs.trigger.dataset }}",
+            "finops_project": "{{ .outputs.trigger.gcp_project }}"
+          }
+        }
+      }
+    },
+    {
+      "identifier": "dispatch_terraform",
+      "title": "Generar Terraform y PR",
+      "config": {
+        "type": "INTEGRATION_ACTION",
+        "installationId": "github-ocean-remove",
+        "integrationProvider": "github-ocean",
+        "integrationInvocationType": "dispatch_workflow",
+        "integrationActionExecutionProperties": {
+          "org": "ajoanes98",
+          "repo": "Port-Workflows",
+          "workflow": "create-bq-table.yml",
+          "reportWorkflowStatus": true,
+          "workflowInputs": {
+            "entity_identifier": "{{ .outputs.trigger.dataset }}:gcp-afp-{{ .outputs.trigger.table_name_suffix }}",
+            "gcp_project": "{{ .outputs.trigger.gcp_project }}",
+            "dataset": "{{ .outputs.trigger.dataset }}",
+            "dataset_id": "{{ .outputs.trigger.dataset | split(\":\") | last }}",
+            "environment": "{{ .outputs.trigger.environment }}",
+            "table_name_suffix": "{{ .outputs.trigger.table_name_suffix }}",
+            "table_name": "gcp-afp-{{ .outputs.trigger.table_name_suffix }}",
+            "table_type": "{{ .outputs.trigger.table_type }}",
+            "description": "{{ .outputs.trigger.description }}",
+            "partition_required": "{{ .outputs.trigger.partition_required | tostring }}",
+            "op_asset_owner": "{{ .outputs.trigger.op_asset_owner }}",
+            "ogd_origen_tabla": "{{ .outputs.trigger.ogd_origen_tabla }}",
+            "op_capa": "{{ .outputs.trigger.op_capa }}",
+            "vb_arquitectura_url": "{{ .outputs.trigger.vb_arquitectura_url // \"\" }}",
+            "port_context": "{{ .workflowRun.identifier }}"
+          }
+        },
+        "onFailure": "continue"
+      }
+    },
+    {
+      "identifier": "check_gha_result",
+      "title": "Resultado GitHub Actions",
+      "config": {
+        "type": "CONDITION",
+        "outlets": [
+          {
+            "identifier": "success",
+            "title": "PR creado",
+            "expression": "(.outputs.dispatch_terraform.workflowStatus // \"unknown\") == \"success\""
+          }
+        ]
+      }
+    },
+    {
+      "identifier": "qa_approval",
+      "title": "Aprobacion QA",
+      "config": {
+        "type": "INPUT",
+        "description": "Revise el Pull Request y el plan de Terraform generado para la tabla gcp-afp-{{ .outputs.trigger.table_name_suffix }} en ambiente {{ .outputs.trigger.environment }}.",
+        "userInputs": {
+          "properties": {
+            "review_notes": {
+              "type": "string",
+              "format": "multi-line",
+              "title": "Notas de revision"
+            }
+          },
+          "buttons": [
+            { "identifier": "approve", "label": "Aprobar", "variant": "PRIMARY" },
+            { "identifier": "reject", "label": "Rechazar", "variant": "DANGER" }
+          ]
+        },
+        "outlets": [
+          {
+            "evaluationMethod": "button",
+            "identifier": "approve",
+            "title": "Aprobado",
+            "numOfResponders": 1
+          },
+          {
+            "evaluationMethod": "button",
+            "identifier": "reject",
+            "title": "Rechazado",
+            "numOfResponders": 1
+          }
+        ],
+        "responders": {
+          "teams": ["qa"]
+        },
+        "notifications": [
+          { "target": "email", "fields": [] },
+          { "target": "slack" }
+        ]
+      }
+    },
+    {
+      "identifier": "update_pending_apply",
+      "title": "Marcar pendiente de apply",
+      "config": {
+        "type": "UPSERT_ENTITY",
+        "blueprintIdentifier": "bq_table",
+        "mapping": {
+          "identifier": "{{ .outputs.trigger.dataset }}:gcp-afp-{{ .outputs.trigger.table_name_suffix }}",
+          "properties": {
+            "provisioning_status": "pending_apply"
+          }
+        }
+      }
+    },
+    {
+      "identifier": "update_rejected",
+      "title": "Marcar rechazado",
+      "config": {
+        "type": "UPSERT_ENTITY",
+        "blueprintIdentifier": "bq_table",
+        "mapping": {
+          "identifier": "{{ .outputs.trigger.dataset }}:gcp-afp-{{ .outputs.trigger.table_name_suffix }}",
+          "properties": {
+            "provisioning_status": "rejected"
+          }
+        },
+        "onFailure": "continue"
+      }
+    },
+    {
+      "identifier": "notify_failed",
+      "title": "Notificar fallo",
+      "config": {
+        "type": "WEBHOOK",
+        "url": "https://api.us.port.io/v1/blueprints/bq_table/entities",
+        "method": "POST",
+        "onFailure": "continue",
+        "body": {
+          "identifier": "{{ .outputs.trigger.dataset }}:gcp-afp-{{ .outputs.trigger.table_name_suffix }}",
+          "properties": {
+            "provisioning_status": "failed"
+          }
+        }
+      }
+    }
+  ],
+  "connections": [
+    { "sourceIdentifier": "trigger", "targetIdentifier": "upsert_bq_table" },
+    { "sourceIdentifier": "upsert_bq_table", "targetIdentifier": "dispatch_terraform" },
+    { "sourceIdentifier": "dispatch_terraform", "targetIdentifier": "check_gha_result" },
+    { "sourceIdentifier": "check_gha_result", "targetIdentifier": "qa_approval", "sourceOutletIdentifier": "success" },
+    { "sourceIdentifier": "check_gha_result", "targetIdentifier": "notify_failed", "fallback": true },
+    { "sourceIdentifier": "qa_approval", "targetIdentifier": "update_pending_apply", "sourceOutletIdentifier": "approve" },
+    { "sourceIdentifier": "qa_approval", "targetIdentifier": "update_rejected", "sourceOutletIdentifier": "reject" }
+  ]
+}

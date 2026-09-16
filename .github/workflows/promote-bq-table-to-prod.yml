@@ -1,0 +1,149 @@
+name: Promote BigQuery Table to Prod
+
+on:
+  workflow_dispatch:
+    inputs:
+      entity_identifier:
+        description: Port bq_table entity identifier
+        required: true
+        type: string
+      table_name:
+        description: Full table name
+        required: true
+        type: string
+      source_dataset:
+        description: QA dataset entity identifier
+        required: true
+        type: string
+      source_dataset_id:
+        description: QA dataset id
+        required: true
+        type: string
+      target_gcp_project:
+        description: Prod GCP project identifier
+        required: false
+        type: string
+        default: gcp-afp-datos-prod
+      target_dataset_id:
+        description: Prod dataset id
+        required: false
+        type: string
+        default: curated
+      port_context:
+        description: Port workflow run identifier
+        required: true
+        type: string
+
+jobs:
+  promote-bq-table:
+    runs-on: ubuntu-latest
+    env:
+      PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
+      PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+
+    steps:
+      - name: Report promotion started
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.us.port.io
+          operation: PATCH_RUN
+          runId: ${{ inputs.port_context }}
+          logMessage: "Starting prod promotion for ${{ inputs.table_name }}"
+
+      - name: Mark entity promoting_to_prod
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.us.port.io
+          operation: UPSERT
+          identifier: ${{ inputs.entity_identifier }}
+          blueprint: bq_table
+          properties: |
+            {
+              "provisioning_status": "promoting_to_prod",
+              "environment": "prod"
+            }
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Generate prod promotion Terraform
+        id: generate
+        run: |
+          TARGET_DIR="terraform/bigquery/${{ inputs.target_gcp_project }}/${{ inputs.target_dataset_id }}"
+          mkdir -p "$TARGET_DIR"
+          TARGET_FILE="$TARGET_DIR/${{ inputs.table_name }}.tf"
+          cat > "$TARGET_FILE" <<EOF
+          # Promoted from QA dataset ${{ inputs.source_dataset_id }}
+          resource "google_bigquery_table" "${{ inputs.table_name }}" {
+            project    = "${{ inputs.target_gcp_project }}"
+            dataset_id = "${{ inputs.target_dataset_id }}"
+            table_id   = "${{ inputs.table_name }}"
+            description = "Promoted to production from QA via Port workflow"
+          }
+          EOF
+          BRANCH="bq-promote/${{ inputs.table_name }}"
+          echo "target_file=$TARGET_FILE" >> "$GITHUB_OUTPUT"
+          echo "branch=$BRANCH" >> "$GITHUB_OUTPUT"
+
+      - name: Create branch, commit, and push
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "github-actions[bot]@users.noreply.github.com"
+          git checkout -b "${{ steps.generate.outputs.branch }}"
+          git add "${{ steps.generate.outputs.target_file }}"
+          git commit -m "feat(bq): promote table ${{ inputs.table_name }} to prod"
+          git push origin "${{ steps.generate.outputs.branch }}"
+
+      - name: Create prod pull request
+        id: pr
+        run: |
+          PR_URL=$(gh pr create \
+            --base main \
+            --head "${{ steps.generate.outputs.branch }}" \
+            --title "Promote BigQuery table to prod: ${{ inputs.table_name }}" \
+            --body "Promotion approved by Gobierno de Datos.\n\nSource dataset: ${{ inputs.source_dataset }}")
+          echo "pr_url=$PR_URL" >> "$GITHUB_OUTPUT"
+
+      - name: Update entity with prod PR
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.us.port.io
+          operation: UPSERT
+          identifier: ${{ inputs.entity_identifier }}
+          blueprint: bq_table
+          properties: |
+            {
+              "provisioning_status": "prod_pr_created",
+              "pr_url": "${{ steps.pr.outputs.pr_url }}"
+            }
+
+      - name: Report success
+        if: success()
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.us.port.io
+          operation: PATCH_RUN
+          runId: ${{ inputs.port_context }}
+          status: SUCCESS
+          logMessage: "Prod promotion PR created: ${{ steps.pr.outputs.pr_url }}"
+
+      - name: Report failure
+        if: failure()
+        uses: port-labs/port-github-action@v1
+        with:
+          clientId: ${{ secrets.PORT_CLIENT_ID }}
+          clientSecret: ${{ secrets.PORT_CLIENT_SECRET }}
+          baseUrl: https://api.us.port.io
+          operation: PATCH_RUN
+          runId: ${{ inputs.port_context }}
+          status: FAILURE
+          logMessage: "Prod promotion failed for ${{ inputs.table_name }}"
