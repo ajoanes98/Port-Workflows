@@ -4,8 +4,12 @@
 # github-ocean integration (INTEGRATION_ACTION, fire-and-forget). This job
 # reports its own outcome back to Port as its final step: on success it marks
 # the fdx_ml_model entity `ready` and attaches the repo + Codespace links; on
-# failure it marks it `failed`. It does not rely on GitHub -> Port webhooks.
-# Secrets used: GH_TOKEN, PORT_CLIENT_ID, PORT_CLIENT_SECRET (EU org).
+# failure it marks it `failed`. It then marks the Port workflow node itself
+# complete (PATCH /v1/workflows/nodes/runs/{id}), so the Port run never hangs
+# waiting on GitHub -> Port webhooks.
+# Secrets used: GH_TOKEN, FDX_PORT_CLIENT_ID, FDX_PORT_CLIENT_SECRET
+# (credentials for the EU "Stark Industries" Port org, kept separate from the
+# PORT_CLIENT_* secrets other workflows in this repo use).
 #
 # Result: a private repo `<owner>/<repo_name>` containing an ML starter project
 # for the requested framework, plus a devcontainer so the developer can open a
@@ -48,6 +52,11 @@ on:
         default: ""
       port_entity:
         description: "Identifier of the fdx_ml_model entity to update when done"
+        required: false
+        type: string
+        default: ""
+      port_node_run_id:
+        description: "Port workflow node run ID (wfnr_...) to mark complete when done"
         required: false
         type: string
         default: ""
@@ -313,9 +322,10 @@ jobs:
       - name: Report outcome to Port
         if: ${{ always() && inputs.port_entity != '' }}
         env:
-          PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
-          PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
+          PORT_CLIENT_ID: ${{ secrets.FDX_PORT_CLIENT_ID }}
+          PORT_CLIENT_SECRET: ${{ secrets.FDX_PORT_CLIENT_SECRET }}
           PORT_ENTITY: ${{ inputs.port_entity }}
+          PORT_NODE_RUN_ID: ${{ inputs.port_node_run_id }}
           JOB_STATUS: ${{ job.status }}
         run: |
           python3 - <<'EOF'
@@ -325,7 +335,11 @@ jobs:
           owner, repo = os.environ["OWNER"], os.environ["REPO"]
           ok = os.environ["JOB_STATUS"] == "success"
 
-          def call(method, path, body, token=None):
+          if not os.environ.get("PORT_CLIENT_ID") or not os.environ.get("PORT_CLIENT_SECRET"):
+              print("::error::Secrets FDX_PORT_CLIENT_ID / FDX_PORT_CLIENT_SECRET are not set on this repository.")
+              sys.exit(1)
+
+          def call(method, path, body, token=None, fatal=True):
               headers = {"Content-Type": "application/json"}
               if token:
                   headers["Authorization"] = f"Bearer {token}"
@@ -335,20 +349,35 @@ jobs:
                   with urllib.request.urlopen(req) as r:
                       return json.loads(r.read() or b"{}")
               except urllib.error.HTTPError as e:
-                  print(f"::error::Port API {method} {path} -> HTTP {e.code}: {e.read().decode()[:500]}")
-                  sys.exit(1)
+                  level = "error" if fatal else "warning"
+                  print(f"::{level}::Port API {method} {path} -> HTTP {e.code}: {e.read().decode()[:500]}")
+                  if fatal:
+                      sys.exit(1)
+                  return None
 
           token = call("POST", "/auth/access_token", {
               "clientId": os.environ["PORT_CLIENT_ID"],
               "clientSecret": os.environ["PORT_CLIENT_SECRET"],
           })["accessToken"]
 
+          # 1. Catalog entity: the result the developer and the dashboard see.
           props = {"status": "ready" if ok else "failed"}
           if ok:
               props["repo_url"] = f"https://github.com/{owner}/{repo}"
               props["codespace_url"] = f"https://codespaces.new/{owner}/{repo}?quickstart=1"
-
           call("POST", "/blueprints/fdx_ml_model/entities?upsert=true&merge=true",
                {"identifier": os.environ["PORT_ENTITY"], "properties": props}, token)
           print(f"Port entity '{os.environ['PORT_ENTITY']}' set to {props['status']}")
+
+          # 2. Workflow node: close it so the Port run finishes instead of hanging.
+          #    Best effort: the entity above is the source of truth.
+          node_run = os.environ.get("PORT_NODE_RUN_ID")
+          if node_run:
+              res = call("PATCH", f"/workflows/nodes/runs/{node_run}", {
+                  "status": "COMPLETED",
+                  "result": "SUCCESS" if ok else "FAILED",
+                  "output": {"repo_url": props.get("repo_url"), "codespace_url": props.get("codespace_url")},
+              }, token, fatal=False)
+              if res is not None:
+                  print(f"Port node run {node_run} marked {'SUCCESS' if ok else 'FAILED'}")
           EOF
