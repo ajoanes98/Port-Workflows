@@ -1,9 +1,11 @@
 # FedEx demo: provisions a real, usable ML workspace for an approved request.
 #
 # Dispatched by the Port workflow `fdx_provision_ml_training_env` via the
-# github-ocean integration (INTEGRATION_ACTION, reportWorkflowStatus: true).
-# Port tracks this run's status itself, so this workflow never calls back into
-# Port and needs no Port credentials. The only secret it uses is GH_TOKEN.
+# github-ocean integration (INTEGRATION_ACTION, fire-and-forget). This job
+# reports its own outcome back to Port as its final step: on success it marks
+# the fdx_ml_model entity `ready` and attaches the repo + Codespace links; on
+# failure it marks it `failed`. It does not rely on GitHub -> Port webhooks.
+# Secrets used: GH_TOKEN, PORT_CLIENT_ID, PORT_CLIENT_SECRET (EU org).
 #
 # Result: a private repo `<owner>/<repo_name>` containing an ML starter project
 # for the requested framework, plus a devcontainer so the developer can open a
@@ -41,6 +43,11 @@ on:
         default: ""
       requested_by:
         description: "Email of the requesting developer"
+        required: false
+        type: string
+        default: ""
+      port_entity:
+        description: "Identifier of the fdx_ml_model entity to update when done"
         required: false
         type: string
         default: ""
@@ -300,3 +307,48 @@ jobs:
             echo "- Codespace: https://codespaces.new/${OWNER}/${REPO}?quickstart=1"
             echo "- Framework: ${FRAMEWORK} | GPU: ${GPU_TYPE:-None} | TTL: ${TTL_HOURS:-not set}h"
           } >> "$GITHUB_STEP_SUMMARY"
+
+      # Reports the outcome straight to Port (EU API). Runs on success AND on
+      # failure so the catalog never gets stuck at "provisioning".
+      - name: Report outcome to Port
+        if: ${{ always() && inputs.port_entity != '' }}
+        env:
+          PORT_CLIENT_ID: ${{ secrets.PORT_CLIENT_ID }}
+          PORT_CLIENT_SECRET: ${{ secrets.PORT_CLIENT_SECRET }}
+          PORT_ENTITY: ${{ inputs.port_entity }}
+          JOB_STATUS: ${{ job.status }}
+        run: |
+          python3 - <<'EOF'
+          import json, os, sys, urllib.request, urllib.error
+
+          base = "https://api.getport.io/v1"
+          owner, repo = os.environ["OWNER"], os.environ["REPO"]
+          ok = os.environ["JOB_STATUS"] == "success"
+
+          def call(method, path, body, token=None):
+              headers = {"Content-Type": "application/json"}
+              if token:
+                  headers["Authorization"] = f"Bearer {token}"
+              req = urllib.request.Request(base + path, data=json.dumps(body).encode(),
+                                           headers=headers, method=method)
+              try:
+                  with urllib.request.urlopen(req) as r:
+                      return json.loads(r.read() or b"{}")
+              except urllib.error.HTTPError as e:
+                  print(f"::error::Port API {method} {path} -> HTTP {e.code}: {e.read().decode()[:500]}")
+                  sys.exit(1)
+
+          token = call("POST", "/auth/access_token", {
+              "clientId": os.environ["PORT_CLIENT_ID"],
+              "clientSecret": os.environ["PORT_CLIENT_SECRET"],
+          })["accessToken"]
+
+          props = {"status": "ready" if ok else "failed"}
+          if ok:
+              props["repo_url"] = f"https://github.com/{owner}/{repo}"
+              props["codespace_url"] = f"https://codespaces.new/{owner}/{repo}?quickstart=1"
+
+          call("POST", "/blueprints/fdx_ml_model/entities?upsert=true&merge=true",
+               {"identifier": os.environ["PORT_ENTITY"], "properties": props}, token)
+          print(f"Port entity '{os.environ['PORT_ENTITY']}' set to {props['status']}")
+          EOF
