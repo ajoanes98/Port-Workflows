@@ -1,0 +1,302 @@
+# FedEx demo: provisions a real, usable ML workspace for an approved request.
+#
+# Dispatched by the Port workflow `fdx_provision_ml_training_env` via the
+# github-ocean integration (INTEGRATION_ACTION, reportWorkflowStatus: true).
+# Port tracks this run's status itself, so this workflow never calls back into
+# Port and needs no Port credentials. The only secret it uses is GH_TOKEN.
+#
+# Result: a private repo `<owner>/<repo_name>` containing an ML starter project
+# for the requested framework, plus a devcontainer so the developer can open a
+# ready-to-code GitHub Codespace in one click.
+#
+# Idempotent: re-running for the same repo_name reuses the repo and only
+# commits if the generated files changed.
+
+name: FedEx - Provision ML Workspace
+
+on:
+  workflow_dispatch:
+    inputs:
+      repo_name:
+        description: "Repository name (lowercase, hyphens), e.g. fdx-ml-demand-forecast"
+        required: true
+        type: string
+      model_title:
+        description: "Human-friendly model name"
+        required: true
+        type: string
+      framework:
+        description: "PyTorch | TensorFlow | JAX | scikit-learn"
+        required: true
+        type: string
+      gpu_type:
+        description: "None | T4 | A100 (recorded in config)"
+        required: false
+        type: string
+        default: "None"
+      ttl_hours:
+        description: "Requested environment time-to-live, in hours"
+        required: false
+        type: string
+        default: ""
+      requested_by:
+        description: "Email of the requesting developer"
+        required: false
+        type: string
+        default: ""
+
+permissions:
+  contents: read
+
+jobs:
+  provision:
+    name: Provision ML workspace
+    runs-on: ubuntu-latest
+    env:
+      # All inputs go through env vars, never interpolated straight into shell,
+      # so a model title containing quotes or $() cannot inject commands.
+      GH_TOKEN: ${{ secrets.GH_TOKEN }}
+      OWNER: ${{ github.repository_owner }}
+      REPO: ${{ inputs.repo_name }}
+      MODEL_TITLE: ${{ inputs.model_title }}
+      FRAMEWORK: ${{ inputs.framework }}
+      GPU_TYPE: ${{ inputs.gpu_type }}
+      TTL_HOURS: ${{ inputs.ttl_hours }}
+      REQUESTED_BY: ${{ inputs.requested_by }}
+
+    steps:
+      - name: Validate inputs
+        run: |
+          set -euo pipefail
+          if [ -z "${GH_TOKEN}" ]; then
+            echo "::error::Secret GH_TOKEN is not set on this repository."
+            exit 1
+          fi
+          if ! [[ "${REPO}" =~ ^[a-z0-9][a-z0-9-]{0,99}$ ]]; then
+            echo "::error::repo_name '${REPO}' must be lowercase letters, digits and hyphens."
+            exit 1
+          fi
+          case "${FRAMEWORK}" in
+            PyTorch|TensorFlow|JAX|scikit-learn) ;;
+            *) echo "::error::Unsupported framework '${FRAMEWORK}'."; exit 1 ;;
+          esac
+
+      - name: Create repository (reuse if it already exists)
+        run: |
+          set -euo pipefail
+          if gh api "repos/${OWNER}/${REPO}" >/dev/null 2>&1; then
+            echo "Repository ${OWNER}/${REPO} already exists, reusing it."
+          else
+            OWNER_TYPE=$(gh api "users/${OWNER}" --jq .type)
+            if [ "${OWNER_TYPE}" = "Organization" ]; then
+              ENDPOINT="orgs/${OWNER}/repos"
+            else
+              ENDPOINT="user/repos"
+            fi
+            gh api -X POST "${ENDPOINT}" \
+              -f name="${REPO}" \
+              -f description="ML workspace for ${MODEL_TITLE} (provisioned via Port)" \
+              -F private=true \
+              -F auto_init=true >/dev/null
+            echo "Created ${OWNER}/${REPO}"
+          fi
+
+      - name: Clone repository (retry while GitHub finishes initializing it)
+        run: |
+          set -euo pipefail
+          for attempt in $(seq 1 10); do
+            if git clone "https://x-access-token:${GH_TOKEN}@github.com/${OWNER}/${REPO}.git" ws 2>/dev/null \
+               && [ -n "$(git -C ws rev-parse --verify HEAD 2>/dev/null)" ]; then
+              echo "Cloned on attempt ${attempt}"
+              exit 0
+            fi
+            rm -rf ws
+            sleep 3
+          done
+          echo "::error::Repository was created but could not be cloned."
+          exit 1
+
+      - name: Generate ML starter project
+        working-directory: ws
+        run: |
+          set -euo pipefail
+          mkdir -p .devcontainer config src
+
+          case "${FRAMEWORK}" in
+            PyTorch)      PKG="torch" ;;
+            TensorFlow)   PKG="tensorflow" ;;
+            JAX)          PKG="jax" ;;
+            scikit-learn) PKG="scikit-learn" ;;
+          esac
+
+          printf '%s\n' "${PKG}" numpy pandas pyyaml jupyter > requirements.txt
+
+          # Written with json.dumps so quotes or symbols in any input are escaped
+          # safely. JSON is valid YAML, so train.py reads it with yaml.safe_load.
+          python3 -c 'import json, os; print(json.dumps({
+              "model": os.environ["MODEL_TITLE"],
+              "framework": os.environ["FRAMEWORK"],
+              "gpu_type": os.environ.get("GPU_TYPE") or "None",
+              "ttl_hours": os.environ.get("TTL_HOURS", ""),
+              "requested_by": os.environ.get("REQUESTED_BY", ""),
+          }, indent=2))' > config/training.yaml
+
+          case "${FRAMEWORK}" in
+            PyTorch)
+              cat > src/train.py <<'EOF'
+          import torch
+          import yaml
+
+
+          def main():
+              cfg = yaml.safe_load(open("config/training.yaml"))
+              device = "cuda" if torch.cuda.is_available() else "cpu"
+              print(f"Training {cfg['model']} with PyTorch {torch.__version__} on {device}")
+              model = torch.nn.Linear(4, 1).to(device)
+              opt = torch.optim.SGD(model.parameters(), lr=0.01)
+              x, y = torch.randn(64, 4, device=device), torch.randn(64, 1, device=device)
+              for step in range(100):
+                  opt.zero_grad()
+                  loss = torch.nn.functional.mse_loss(model(x), y)
+                  loss.backward()
+                  opt.step()
+              print(f"Done. Final loss: {loss.item():.4f}")
+
+
+          if __name__ == "__main__":
+              main()
+          EOF
+              ;;
+            TensorFlow)
+              cat > src/train.py <<'EOF'
+          import numpy as np
+          import tensorflow as tf
+          import yaml
+
+
+          def main():
+              cfg = yaml.safe_load(open("config/training.yaml"))
+              print(f"Training {cfg['model']} with TensorFlow {tf.__version__}")
+              model = tf.keras.Sequential([tf.keras.layers.Dense(1, input_shape=(4,))])
+              model.compile(optimizer="sgd", loss="mse")
+              x, y = np.random.randn(64, 4), np.random.randn(64, 1)
+              history = model.fit(x, y, epochs=10, verbose=0)
+              print(f"Done. Final loss: {history.history['loss'][-1]:.4f}")
+
+
+          if __name__ == "__main__":
+              main()
+          EOF
+              ;;
+            JAX)
+              cat > src/train.py <<'EOF'
+          import jax
+          import jax.numpy as jnp
+          import yaml
+
+
+          def main():
+              cfg = yaml.safe_load(open("config/training.yaml"))
+              print(f"Training {cfg['model']} with JAX {jax.__version__} on {jax.devices()}")
+              key = jax.random.PRNGKey(0)
+              x = jax.random.normal(key, (64, 4))
+              y = jax.random.normal(key, (64, 1))
+              w = jnp.zeros((4, 1))
+
+              def loss(w):
+                  return jnp.mean((x @ w - y) ** 2)
+
+              grad = jax.jit(jax.grad(loss))
+              for _ in range(100):
+                  w = w - 0.01 * grad(w)
+              print(f"Done. Final loss: {loss(w):.4f}")
+
+
+          if __name__ == "__main__":
+              main()
+          EOF
+              ;;
+            scikit-learn)
+              cat > src/train.py <<'EOF'
+          import numpy as np
+          import sklearn
+          import yaml
+          from sklearn.linear_model import LinearRegression
+
+
+          def main():
+              cfg = yaml.safe_load(open("config/training.yaml"))
+              print(f"Training {cfg['model']} with scikit-learn {sklearn.__version__}")
+              x, y = np.random.randn(64, 4), np.random.randn(64)
+              model = LinearRegression().fit(x, y)
+              print(f"Done. R^2 on training data: {model.score(x, y):.4f}")
+
+
+          if __name__ == "__main__":
+              main()
+          EOF
+              ;;
+          esac
+
+          cat > .devcontainer/devcontainer.json <<'EOF'
+          {
+            "name": "ML workspace",
+            "image": "mcr.microsoft.com/devcontainers/python:3.11",
+            "postCreateCommand": "pip install -r requirements.txt",
+            "customizations": {
+              "vscode": {
+                "extensions": ["ms-python.python", "ms-toolsai.jupyter"]
+              }
+            }
+          }
+          EOF
+
+          cat > README.md <<EOF
+          # ${MODEL_TITLE}
+
+          ML workspace provisioned through Port after approval.
+
+          | | |
+          |---|---|
+          | Framework | ${FRAMEWORK} |
+          | Requested GPU | ${GPU_TYPE:-None} |
+          | Time to live | ${TTL_HOURS:-not set} hours |
+          | Requested by | ${REQUESTED_BY:-unknown} |
+
+          ## Start coding
+
+          Open in GitHub Codespaces: https://codespaces.new/${OWNER}/${REPO}?quickstart=1
+
+          The dev container installs everything in \`requirements.txt\`. Then run:
+
+          \`\`\`bash
+          python src/train.py
+          \`\`\`
+
+          Note: standard Codespaces machines are CPU-only. The requested GPU type is
+          recorded in \`config/training.yaml\` for the training platform to honor.
+          EOF
+
+      - name: Commit and push
+        working-directory: ws
+        run: |
+          set -euo pipefail
+          git config user.name "Port Platform Bot"
+          git config user.email "platform-bot@users.noreply.github.com"
+          git add -A
+          if git diff --cached --quiet; then
+            echo "Nothing changed, repository already up to date."
+          else
+            git commit -m "chore: ML starter project for ${MODEL_TITLE} (${FRAMEWORK})"
+            git push
+          fi
+
+      - name: Summary
+        run: |
+          {
+            echo "### ✅ ML workspace ready: ${MODEL_TITLE}"
+            echo ""
+            echo "- Repository: https://github.com/${OWNER}/${REPO}"
+            echo "- Codespace: https://codespaces.new/${OWNER}/${REPO}?quickstart=1"
+            echo "- Framework: ${FRAMEWORK} | GPU: ${GPU_TYPE:-None} | TTL: ${TTL_HOURS:-not set}h"
+          } >> "$GITHUB_STEP_SUMMARY"
