@@ -104,7 +104,7 @@ jobs:
         run: |
           syft . \
             --output cyclonedx-json=sbom.json \
-            --exclude ".git/**" \
+            --exclude "./.git/**" \
             --exclude "**/test/**" \
             --exclude "**/tests/**" \
             --exclude "**/testFixtures/**" \
@@ -137,8 +137,10 @@ jobs:
       # -----------------------------------------------------------------------
       # 5. Authenticate with Port API
       #    Exchanges client credentials for a short-lived access token.
+      #    PRs only validate SBOM extraction; full sync runs on main push.
       # -----------------------------------------------------------------------
       - name: Get Port access token
+        if: github.event_name != 'pull_request'
         id: port-auth
         run: |
           TOKEN_RESPONSE=$(curl -s -X POST \
@@ -168,6 +170,7 @@ jobs:
       #    This is the diff baseline — we only upsert net-new purls.
       # -----------------------------------------------------------------------
       - name: Fetch existing tracked purls from Port
+        if: github.event_name != 'pull_request'
         run: |
           # Paginate through all entities (Port returns max 500 per page)
           PAGE=1
@@ -208,6 +211,7 @@ jobs:
       #    Both files must be sorted (purls.txt already is; sort existing too).
       # -----------------------------------------------------------------------
       - name: Compute net-new purls
+        if: github.event_name != 'pull_request'
         run: |
           sort existing_purls.txt -o existing_purls.txt
 
@@ -231,7 +235,7 @@ jobs:
       #    otherwise always true on push/PR).
       # -----------------------------------------------------------------------
       - name: Sync net-new purls to Sonatype Guide catalog
-        if: env.NOTHING_TO_SYNC != 'true'
+        if: github.event_name != 'pull_request' && env.NOTHING_TO_SYNC != 'true'
         run: |
           FETCH_REMEDIATION="${{ github.event.inputs.fetch_remediation || 'true' }}"
           SUCCESS=0
@@ -300,6 +304,10 @@ jobs:
         run: |
           echo "## Sonatype Guide purl sync" >> "$GITHUB_STEP_SUMMARY"
           echo "" >> "$GITHUB_STEP_SUMMARY"
+          if [ "${{ github.event_name }}" = "pull_request" ]; then
+            echo "Pull request: validated SBOM and purl extraction only (Port sync runs on push to \`main\`)." >> "$GITHUB_STEP_SUMMARY"
+            echo "" >> "$GITHUB_STEP_SUMMARY"
+          fi
           echo "| Metric | Count |" >> "$GITHUB_STEP_SUMMARY"
           echo "|--------|-------|" >> "$GITHUB_STEP_SUMMARY"
           echo "| Purls in repo SBOM | ${{ env.PURL_COUNT || '—' }} |" >> "$GITHUB_STEP_SUMMARY"
