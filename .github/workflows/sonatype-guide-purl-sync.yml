@@ -104,7 +104,7 @@ jobs:
         run: |
           syft . \
             --output cyclonedx-json=sbom.json \
-            --exclude ".git/**" \
+            --exclude "./.git/**" \
             --exclude "**/test/**" \
             --exclude "**/tests/**" \
             --exclude "**/testFixtures/**" \
